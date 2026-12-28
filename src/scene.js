@@ -4,6 +4,8 @@ import { packColor, packHalf2, packOct } from './math.js';
 export const SLOTS = 16, LIST = 64, NONE = 0xffffffff, SAMPLES = 8;
 const BULB_KINDS = new Set(['street', 'wall', 'balcony', 'foot', 'canopy', 'interior', 'uplight', 'mid', 'signal']);
 const GRID = 8;
+export const FLOOR = 4, LAYERS = 4;          // 床のライトの格子 (m) と、同じ場所に重なる階の上限
+const FLOOR_ROLES = new Set(['road', 'sidewalk', 'ground', 'floor', 'foundation', 'ramp', 'stair', 'track']);
 const key = (x, z) => (x + 4096) * 8192 + (z + 4096);
 
 export async function loadCity(progress) {
@@ -27,6 +29,17 @@ function closest(p, a, b, c) {
   const k = 1 / (va + vb + vc || 1); return [1 - (vb + vc) * k, vb * k, vc * k];
 }
 
+// 多角形を軸 ax の値 v で切り、keepLow なら小さい側を残す
+function clip(poly, ax, v, keepLow) {
+  const out = [], s = keepLow ? 1 : -1;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length], da = (a[ax] - v) * s, db = (b[ax] - v) * s;
+    if (da <= 0) out.push(a);
+    if ((da < 0 && db > 0) || (da > 0 && db < 0)) { const t = da / (da - db); out.push(a.map((x, k) => x + (b[k] - x) * t)); }
+  }
+  return out;
+}
+
 class City {
   constructor(meta, bin) {
     Object.assign(this, meta);
@@ -38,8 +51,9 @@ class City {
     this.vi8 = new Int8Array(bin, 0, vb);
     let r = 0;
     this.instances.forEach((o, i) => { o.i = i; o.rb = r; r += this.meshes[o.m].cells; o.scale = Math.hypot(o.x[0], o.x[4], o.x[8]); });
-    this.receiverCount = r;
+    this.meshReceivers = r;
     this.lights.forEach(l => { l.cd = l.c.map(v => v * l.lm); });
+    this.buildFloor(); r += this.floor.cells.length; this.receiverCount = r;
     this.handLight = this.lights.length;      // 手持ちのライトは最後の番号
     this.lights.push({ o: -1, p: [0, -999, 0], d: [0, 0, 0], w: 4 * Math.PI, c: [1, 0.8, 0.55], cd: [1500, 1200, 825], r: 0, s: 0.08, k: 'hand' });
     this.slotBuf = new ArrayBuffer(r * SLOTS * 32);
@@ -49,11 +63,46 @@ class City {
     this.lists = new Uint32Array(this.lights.length * LIST);
     this.staticLists = this.lights.map(() => []);
     this.best = new Map();                                             // (マス, 灯) -> その灯がいちばん強く当たる点
-    this.ratio = new Map(); this.see = new Map();                      // 先に調べた見え具合 (マス, 灯) -> 得点
+    this.ratio = new Map(); this.see = new Map(); this.mean = new Map();                      // 先に調べた見え具合 (マス, 灯) -> 得点
     this.buildCells();
     this.buildReceivers();
     this.buildHeight();
     this.lights.forEach((l, i) => this.writeLight(i));
+  }
+
+  // 床は部品と無関係に、世界座標の 4 m 格子でライトを持つ。同じ場所に階が重なるときは高さで分ける
+  buildFloor() {
+    const L = this.lights.filter(l => l.r), lo = [0, 2].map(d => Math.floor(Math.min(...L.map(l => l.p[d] - l.r)) / FLOOR) - 1), hi = [0, 2].map(d => Math.ceil(Math.max(...L.map(l => l.p[d] + l.r)) / FLOOR) + 1);
+    const nx = hi[0] - lo[0], nz = hi[1] - lo[1], cols = new Map(), { vf, vi8, indexData: ix } = this;
+    for (const m of this.meshes) if (m.ground || FLOOR_ROLES.has(m.role)) m.f |= 16;
+    for (const o of this.instances) {
+      const m = this.meshes[o.m], x = o.x; if (!(m.f & 16)) continue;
+      for (let t = m.first; t < m.first + m.count; t += 3) {
+        // 頂点 = 位置 3 + 法線 3 (世界座標)
+        const P = [0, 1, 2].map(k => { const q = ix[t + k] * 6, b = q * 4 + 12, w = [0, 1, 2].map(d => x[d * 4] * vf[q] + x[d * 4 + 1] * vf[q + 1] + x[d * 4 + 2] * vf[q + 2] + x[d * 4 + 3]);
+          return [...w, ...[0, 1, 2].map(d => (x[d * 4] * vi8[b] + x[d * 4 + 1] * vi8[b + 1] + x[d * 4 + 2] * vi8[b + 2]) / 127 / o.scale)]; });
+        if (P[0][4] + P[1][4] + P[2][4] < 2.1) continue;
+        const u = [0, 2].map(d => Math.floor(Math.min(P[0][d], P[1][d], P[2][d]) / FLOOR + 1e-6)), v = [0, 2].map(d => Math.floor(Math.max(P[0][d], P[1][d], P[2][d]) / FLOOR - 1e-6));
+        for (let i = Math.max(u[0], lo[0]); i <= Math.min(v[0], hi[0] - 1); i++) {
+          const A = clip(clip(P, 0, i * FLOOR, false), 0, (i + 1) * FLOOR, true); if (A.length < 3) continue;
+          for (let j = Math.max(u[1], lo[1]); j <= Math.min(v[1], hi[1] - 1); j++) {
+            const B = clip(clip(A, 2, j * FLOOR, false), 2, (j + 1) * FLOOR, true); if (B.length < 3) continue;
+            const k = (j - lo[1]) * nx + i - lo[0]; let c = cols.get(k); if (!c) cols.set(k, c = []);
+            for (let n = 1; n + 1 < B.length; n++) {
+              const T = [B[0], B[n], B[n + 1]], a = Math.hypot((T[1][1] - T[0][1]) * (T[2][2] - T[0][2]) - (T[1][2] - T[0][2]) * (T[2][1] - T[0][1]), (T[1][2] - T[0][2]) * (T[2][0] - T[0][0]) - (T[1][0] - T[0][0]) * (T[2][2] - T[0][2]), (T[1][0] - T[0][0]) * (T[2][1] - T[0][1]) - (T[1][1] - T[0][1]) * (T[2][0] - T[0][0])) / 2;
+              if (a > 1e-4) c.push({ v: T, n: T.map(q => q.slice(3)), a, y0: Math.min(T[0][1], T[1][1], T[2][1]), y1: Math.max(T[0][1], T[1][1], T[2][1]) });
+            }
+          }
+        }
+      }
+    }
+    const table = new ArrayBuffer(nx * nz * LAYERS * 8), U = new Uint32Array(table).fill(NONE), F = new Float32Array(table), cells = [];
+    for (const [k, list] of cols) {
+      list.sort((a, b) => a.y0 - b.y0); const layers = [];
+      for (const t of list) { const e = layers[layers.length - 1]; if (e && (t.y0 <= e.y1 + 2.2 || layers.length === LAYERS)) { e.t.push(t); e.y1 = Math.max(e.y1, t.y1); } else layers.push({ t: [t], y1: t.y1 }); }
+      layers.forEach((e, n) => { U[(k * LAYERS + n) * 2] = this.meshReceivers + cells.length; F[(k * LAYERS + n) * 2 + 1] = e.y1 + 0.3; cells.push(e.t.sort((a, b) => b.a - a.a)); });
+    }
+    this.floor = { x0: lo[0], z0: lo[1], nx, nz, table, cells };
   }
 
   // マスごとの箱と、面積に比例した 8 個の標本点 (局所座標)
@@ -98,6 +147,19 @@ class City {
     this.rbox = new Float32Array(this.receiverCount * 6);
     this.rinst = new Uint32Array(this.receiverCount);
     for (const o of this.instances) this.updateReceivers(o);
+    this.rinst.fill(NONE, this.meshReceivers);
+    this.floor.cells.forEach((T, c) => {
+      const r = this.meshReceivers + c, B = this.rbox, S = this.samples, area = T.reduce((s, t) => s + t.a, 0); let acc = 0, done = 0;
+      B.set([1e9, 1e9, 1e9, -1e9, -1e9, -1e9], r * 6);
+      for (const t of T) {
+        for (const p of t.v) for (let d = 0; d < 3; d++) { B[r * 6 + d] = Math.min(B[r * 6 + d], p[d]); B[r * 6 + 3 + d] = Math.max(B[r * 6 + 3 + d], p[d]); }
+        acc += t.a;
+        while (done < SAMPLES && acc >= (done + 0.5) / SAMPLES * area - 1e-9) {
+          const j = done++, s = Math.sqrt((j * 0.7549 + 0.31) % 1), v = (j * 0.5698 + 0.17) % 1, w = [1 - s, s * (1 - v), s * v];
+          for (let d = 0; d < 3; d++) { S[(r * SAMPLES + j) * 8 + d] = w[0] * t.v[0][d] + w[1] * t.v[1][d] + w[2] * t.v[2][d]; S[(r * SAMPLES + j) * 8 + 4 + d] = w[0] * t.n[0][d] + w[1] * t.n[1][d] + w[2] * t.n[2][d]; }
+        }
+      }
+    });
   }
   updateReceivers(o) {
     const m = this.meshes[o.m], x = o.x, S = this.samples, B = this.rbox, leaf = m.role === 'tree' || m.role === 'plant' ? 1 : 0;
@@ -171,6 +233,7 @@ class City {
   }
 
   // 影を落とす部品の表。起動時に全ライト、動く物は毎フレーム足す
+  mover(r) { return r < this.meshReceivers && this.isMover(this.instances[this.rinst[r]]); }
   isMover(o) { return (this.meshes[o.m].f & 8) !== 0; }
   buildLists() {
     const cells = new Map();
@@ -263,17 +326,17 @@ class City {
   }
   // マスの中で、その灯がいちばん強く当たる点。標本点 8 個だけだと、端にだけ届く灯を取りこぼして境目で光が切れる
   bestPoint(l, r) {
-    const o = this.instances[this.rinst[r]], m = this.meshes[o.m], x = o.x, { vf, vi8, indexData: ix } = this, s2 = o.scale * o.scale;
+    const fl = r >= this.meshReceivers, o = fl ? { x: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], scale: 1 } : this.instances[this.rinst[r]], m = fl ? null : this.meshes[o.m], x = o.x, { vf, vi8, indexData: ix } = this, s2 = o.scale * o.scale;
     const w = [0, 1, 2].map(d => l.p[d] - x[d * 4 + 3]), L = [0, 1, 2].map(e => (w[0] * x[e] + w[1] * x[4 + e] + w[2] * x[8 + e]) / s2);
     const leaf = this.samples[r * SAMPLES * 8 + 7]; let top = 0, P = null, N = null;
     // スポットは最寄りの点が円錐の外に出ることがあるので、軸に沿った点からの最寄りも調べる
     const cone = l.w < 12, ax = cone ? [0, 1, 2].map(e => (l.d[0] * x[e] + l.d[1] * x[4 + e] + l.d[2] * x[8 + e]) / s2) : null, edge = 1 - l.w / (2 * Math.PI);
     const from = cone ? [0, 0.12, 0.25, 0.45, 0.7, 1].map(k => L.map((v, e) => v + ax[e] * l.r * k)) : [L];
-    for (const t of m.tris[r - o.rb]) {
-      const i = [0, 1, 2].map(k => ix[m.first + t * 3 + k]), v = i.map(q => [vf[q * 6], vf[q * 6 + 1], vf[q * 6 + 2]]);
+    for (const t of fl ? this.floor.cells[r - this.meshReceivers].slice(0, 160) : m.tris[r - o.rb]) {
+      const i = fl ? null : [0, 1, 2].map(k => ix[m.first + t * 3 + k]), v = fl ? t.v : i.map(q => [vf[q * 6], vf[q * 6 + 1], vf[q * 6 + 2]]), vn = fl ? t.n : i.map(q => [vi8[q * 24 + 12] / 127, vi8[q * 24 + 13] / 127, vi8[q * 24 + 14] / 127]);
       for (const f of from) {
         const b = closest(f, v[0], v[1], v[2]), p = [0, 1, 2].map(d => v[0][d] * b[0] + v[1][d] * b[1] + v[2][d] * b[2]);
-        const n = [0, 1, 2].map(d => (vi8[i[0] * 24 + 12 + d] * b[0] + vi8[i[1] * 24 + 12 + d] * b[1] + vi8[i[2] * 24 + 12 + d] * b[2]) / 127);
+        const n = [0, 1, 2].map(d => vn[0][d] * b[0] + vn[1][d] * b[1] + vn[2][d] * b[2]);
         const u = [L[0] - p[0], L[1] - p[1], L[2] - p[2]], d2 = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]) * s2; if (d2 > l.r * l.r) continue;
         const D = Math.sqrt(d2) + 1e-4, c = (u[0] * n[0] + u[1] * n[1] + u[2] * n[2]) * o.scale / D;
         let e = (leaf ? Math.max(0, c * 0.6 + 0.4) : c) / Math.max(d2, 0.04);
@@ -285,7 +348,7 @@ class City {
     return [...[0, 1, 2].map(d => x[d * 4] * P[0] + x[d * 4 + 1] * P[1] + x[d * 4 + 2] * P[2] + x[d * 4 + 3]), leaf, ...[0, 1, 2].map(d => (x[d * 4] * N[0] + x[d * 4 + 1] * N[1] + x[d * 4 + 2] * N[2]) / o.scale), 1];
   }
   bestOf(i, r) {
-    if (this.isMover(this.instances[this.rinst[r]])) return null;
+    if (this.mover(r)) return null;
     if (i === this.handLight) return this.bestPoint(this.lights[i], r);
     const k = r * 8192 + i; let b = this.best.get(k);
     if (b === undefined) this.best.set(k, b = this.bestPoint(this.lights[i], r));
@@ -321,12 +384,13 @@ class City {
       }
     }
     c.sort((p, q) => q[0] - p[0]);
-    const mover = this.isMover(this.instances[this.rinst[r]]);
+    const mover = this.mover(r);
     // 最後の枠は灯ではなく、5 灯目から先をまとめた「マスの平均の光」1 色
     const rest = [0, 0, 0];
-    for (let k = 4; k < c.length; k++) {
+    const long = Math.max(B[a + 3] - B[a], B[a + 4] - B[a + 1], B[a + 5] - B[a + 2]) > 12;   // 長い部品では平均に意味がないので足さない
+    for (let k = 4; k < c.length && !long; k++) {
       const [s, i] = c[k], q = this.lights[i].cd, lum = q[0] * 0.3 + q[1] * 0.5 + q[2] * 0.2;
-      for (let d = 0; d < 3; d++) rest[d] += s * 0.85 * q[d] / lum;
+      for (let d = 0; d < 3; d++) rest[d] += (this.mean.get(r * 8192 + i) ?? s * 0.85) * q[d] / lum;
     }
     this.slotU[(r * SLOTS + SLOTS - 1) * 8 + 4] = packColor(rest); this.slotU[(r * SLOTS + SLOTS - 1) * 8 + 7] = NONE;
     for (let k = 0; k < SLOTS - 1; k++) {
@@ -338,7 +402,7 @@ class City {
   assignAll() {
     const st = { lit: 0, over: 0, kept: 0, total: 0, hist: new Array(6).fill(0) };
     for (let r = 0; r < this.receiverCount; r++) {
-      const c = this.assign(r); if (!c.length) continue;
+      const c = this.assign(r); if (!c.length || (r < this.meshReceivers && this.meshes[this.instances[this.rinst[r]].m].f & 16)) continue;   // 床の部品は格子の側で数える
       st.lit++; const sum = c.reduce((s, v) => s + v[0], 0), top = c[0][0] + (c[1] ? c[1][0] : 0), n = c.filter(v => v[0] > sum * 0.03).length;
       st.total += sum; st.kept += top; st.hist[Math.min(n, 5)]++; if (n > 2) st.over++;
     }
@@ -347,8 +411,8 @@ class City {
   // GPU で調べた「見え具合つきの得点」を入れて順位を付け直す
   applySeen(score) {
     for (let r = 0; r < this.receiverCount; r++) for (let k = 0; k < SLOTS - 1; k++) {
-      const raw = this.slotU[(r * SLOTS + k) * 8 + 7], id = raw & 0xffff; if (raw === NONE || this.isMover(this.instances[this.rinst[r]])) break;
-      const v = score[r * SLOTS + k];
+      const raw = this.slotU[(r * SLOTS + k) * 8 + 7], id = raw & 0xffff; if (raw === NONE || this.mover(r)) break;
+      const v = score[(r * SLOTS + k) * 2]; this.mean.set(r * 8192 + id, score[(r * SLOTS + k) * 2 + 1]);   // 平均の光には面の平均だけを使う (最大を混ぜると大きい部品が丸ごと光る)
       this.see.set(r * 8192 + id, v);
       this.ratio.set(r * 8192 + id, Math.round(255 * Math.min(1, v / Math.max(this.score(this.lights[id], r, this.bestOf(id, r)), 1e-6))));
     }

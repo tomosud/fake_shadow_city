@@ -4,7 +4,7 @@ import { Dynamics } from './dynamics.js';
 import { viewProj, invert, add, norm, sub } from './math.js';
 
 const $ = s => document.querySelector(s), url = new URLSearchParams(location.search);
-const opt = { sdfRes: 32, lowScale: 2, view: 0, exposure: 0.9, ambient: 0.05, gain: 1, bias: 0.05, slots: 2, fill: 2, steps: 16, shadow: 1, source: 1, spec: 2, wet: 0.8, pre: true, contact: 0.35, renderScale: 1, walk: true, hand: false, cam: 1 };
+const opt = { sdfRes: 32, lowScale: 2, view: 0, exposure: 0.9, ambient: 0.05, gain: 1, bias: 0.05, slots: 2, fill: 2, floorGrid: true, steps: 16, shadow: 1, source: 1, spec: 2, wet: 0.8, pre: true, contact: 0.35, renderScale: 1, walk: true, hand: false, cam: 1 };
 const defaults = { ...opt };
 for (const [k, v] of url) if (k in opt) opt[k] = typeof opt[k] === 'boolean' ? v === '1' || v === 'true' : +v;
 
@@ -13,6 +13,7 @@ const PANEL = [
   ['影', 'shadow', 'seg', [['なし', 0], ['部品の距離場', 1], ['粗い距離場', 2]], '部品の距離場 = 部品ごとの低解像度 SDF（MDF）。粗い距離場 = 街全体で 1 枚（GDF）'],
   ['影を解く所', 'pre', 'seg', [['画面で先に', true], ['マテリアル内', false]], '先に低解像度の画面で 2 灯分だけ解いておくか、マテリアルの中でその場で解くか'],
   ['1 マスの灯数', 'slots', 'seg', [['1', 1], ['2', 2], ['4', 4], ['15（比較用）', 15]], '15 はほぼ制限なし。2 灯との差を見るためのもので、画面での先行計算は使いません'],
+  ['床のライト', 'floorGrid', 'seg', [['部品ごと', false], ['4 m 格子', true]], '床は部品の大きさと関係なく、世界座標の 4 m 四方ごとに自分の灯を持ちます。立体に重なる所は高さで分けます'],
   ['あふれた灯', 'fill', 'seg', [['捨てる', 0], ['影なしで足す', 2]], '3・4 灯目は影を追わず、焼いておいた「そのマスからの平均の見え具合」を掛けて足し、その先はマスごとに平均の光 1 色へまとめます。マスの継ぎ目が目立たなくなります'],
   ['照り', 'spec', 'seg', [['なし', 0], ['持っている灯だけ', 1], ['＋路面の映り込み', 2]], '路面の映り込みは、灯ごとに反射が伸びる範囲だけを帯で描きます'],
   ['見る物', 'view', 'select', [['完成', 0], ['光だけ（白い模型）', 1], ['遮蔽（赤 = 1 灯目 緑 = 2 灯目）', 2], ['ライトを持つマス', 3], ['距離場を引いた回数', 4], ['先行計算で足りず解き直した所', 5], ['粗い距離場そのもの', 6], ['ライトの位置', 7]]],
@@ -102,8 +103,11 @@ function step(now, fixed) {
 function report() {
   const m = R.timer?.ms, s = city.stats, L = city.lists; let n = 0, k = 0;
   for (let i = 0; i < city.lights.length - 1; i++) { n += L[i * 64]; k++; }
-  const rows = m ? Object.entries(m).map(([a, b]) => [a, `${b.toFixed(2)} ms`]) : [['GPU の時間', '計測できない環境']];
-  rows.push(['CPU の更新', `${(step.cpu || 0).toFixed(2)} ms`], ['画面', `${R.w}×${R.h} / ${fps.toFixed(0)} fps`], ['ライト', `${(city.lights.length - 1).toLocaleString()} 灯`], ['光の届くマス', s.lit.toLocaleString()],
+  // 右上: 処理ごとの ms。順番は描く順に固定する
+  const f = v => `${v.toFixed(2)} ms`, order = ['下描き', '遮蔽の先行計算', '路面の映り込み', 'マテリアル', '仕上げ'], ms = m ? order.filter(k => k in m).map(k => [k, f(m[k])]) : [];
+  $('#ms').innerHTML = [['GPU 合計', m ? f(Object.values(m).reduce((a, b) => a + b, 0)) : '計測できません', 'sum'], ...ms, ['CPU の更新', f(step.cpu || 0)]].map(([a, b, c]) => `<dt class="${c || ''}">${a}</dt><dd class="${c || ''}">${b}</dd>`).join('');
+  const rows = [];
+  rows.push(['画面', `${R.w}×${R.h} / ${fps.toFixed(0)} fps`], ['ライト', `${(city.lights.length - 1).toLocaleString()} 灯`], ['光の届くマス', s.lit.toLocaleString()],
     ['2 灯で足りる光の量', `${(s.kept / s.total * 100).toFixed(1)} %`], ['1 灯が調べる部品', `平均 ${(n / k).toFixed(1)} 個`], ['距離場', `${R.atlasInfo.count} 部品 ${R.atlasInfo.mb.toFixed(0)} MB`]);
   $('#stats').innerHTML = rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('');
 }

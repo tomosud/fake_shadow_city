@@ -1,6 +1,7 @@
 // 下描き (深度・法線・番号) と、マテリアル内ライティングの本描き
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> insts: array<Inst>;
+@group(0) @binding(2) var<storage, read> floorGrid: array<vec2u>;   // [列 * 4 階] 受け手の番号, その階の上端の高さ
 
 @group(2) @binding(0) var depthTex: texture_depth_2d;
 @group(2) @binding(1) var idTex: texture_2d<u32>;
@@ -36,6 +37,20 @@ struct VOut {
   return v;
 }
 
+// 床は部品ではなく、世界座標の 4 m 格子からライトを引く
+fn receiverOf(v: VOut, N: vec3f) -> u32 {
+  if ((v.flags & 16u) == 0u || frame.d.y < 0.5 || N.y < 0.7) { return v.rid; }
+  let c = floor(v.P.xz / 4.0) - frame.floor.xy;
+  if (any(c < vec2f(0.0)) || any(c >= frame.floor.zw)) { return v.rid; }
+  let k = (u32(c.y) * u32(frame.floor.z) + u32(c.x)) * 4u;
+  for (var i = 0u; i < 4u; i++) {
+    let e = floorGrid[k + i];
+    if (e.x == NONE) { break; }
+    if (v.P.y <= bitcast<f32>(e.y)) { return e.x; }
+  }
+  return v.rid;
+}
+
 struct GOut { @location(0) id: u32, @location(1) n: vec4f };
 
 // 濡れた路面: 水たまりほど粗さが小さい
@@ -57,7 +72,7 @@ fn rippled(P: vec3f, N: vec3f, mat: u32) -> vec3f {
 @fragment fn fsPre(v: VOut, @builtin(front_facing) ff: bool) -> GOut {
   var g: GOut;
   let N = select(-1.0, 1.0, ff) * normalize(v.N);
-  g.id = v.rid | (v.mat << 18u) | (u32(wetRough(v.P, v.mat, frame.c.y * step(0.8, N.y)) * 1023.0) << 22u);
+  g.id = receiverOf(v, N) | (v.mat << 18u) | (u32(wetRough(v.P, v.mat, frame.c.y * step(0.8, N.y)) * 1023.0) << 22u);
   g.n = vec4f(rippled(v.P, N, v.mat) * 0.5 + 0.5, 1.0);
   return g;
 }
@@ -105,7 +120,7 @@ fn heat(x: f32) -> vec3f {
   let toV = frame.cam.xyz - v.P; let camDist = length(toV); let V = toV / camDist;
   let view = u32(frame.low.w);
   let K = u32(frame.b.x);
-  let base = v.rid * SLOTS;
+  let rid = receiverOf(v, N); let base = rid * SLOTS;
   var albedo = v.color;
   if (view == 1u || view == 2u) { albedo = vec3f(0.5); }
   let isGround = v.mat == 3u || v.mat == 4u || v.mat == 8u;
@@ -141,7 +156,7 @@ fn heat(x: f32) -> vec3f {
       if (glossy) { gloss += textureLoad(glossTex, lp, 0).rgb * w; glossW += w; }
       if (!pre) { continue; }
       let vis = textureLoad(visTex, lp, 0);
-      if (gid == v.rid) { visSum += vis * w; visW += vec4f(w); }
+      if (gid == rid) { visSum += vis * w; visW += vec4f(w); }
       else {
         for (var k = 0u; k < K; k++) {
           if (ids[k] == 0xffffu) { continue; }
@@ -182,7 +197,7 @@ fn heat(x: f32) -> vec3f {
 
   if (view == 2u) { return vec4f(select(vec3f(0.02), vec3f(dbg, 0.15), used > 0.0), 1.0) / frame.a.x; }
   if (view == 3u) {
-    let h = f32(v.rid);
+    let h = f32(rid);
     let c = vec3f(fract(h * 0.6180), fract(h * 0.7548), fract(h * 0.5698));
     return vec4f(mix(vec3f(0.04), c, 0.12 + 0.38 * min(used, 2.0)), 1.0) / frame.a.x;
   }

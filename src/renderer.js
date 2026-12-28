@@ -47,6 +47,7 @@ export class Renderer {
     this.instBuf = this.buf(this.instData.byteLength, S, this.instData);
     this.slotGpu = this.buf(c.slotBuf.byteLength, S | U().COPY_SRC);
     this.lightGpu = this.buf(c.lightBuf.byteLength, S, c.lightBuf);
+    this.floorGpu = this.buf(c.floor.table.byteLength, S, c.floor.table);
     this.listGpu = this.buf(c.lists.byteLength, S);
 
     progress('低解像度の距離場を焼く'); await tick();
@@ -187,7 +188,7 @@ export class Renderer {
   async pipelines() {
     const d = this.device, s = this.src, VFC = 7, FC = 6;
     const ro = (binding, visibility) => ({ binding, visibility, buffer: { type: 'read-only-storage' } });
-    this.L0 = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: VFC, buffer: {} }, ro(1, VFC)] });
+    this.L0 = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: VFC, buffer: {} }, ro(1, VFC), ro(2, 2)] });
     this.L1 = d.createBindGroupLayout({ entries: [ro(0, FC), ro(1, FC), ro(2, FC), ro(3, VFC), { binding: 4, visibility: FC, texture: { viewDimension: '3d' } }, { binding: 5, visibility: VFC, texture: { viewDimension: '3d' } }, { binding: 6, visibility: VFC, sampler: {} }] });
     const scr = [{ binding: 0, visibility: FC, texture: { sampleType: 'depth' } }, { binding: 1, visibility: FC, texture: { sampleType: 'uint' } }, { binding: 2, visibility: FC, texture: {} }];
     this.L2 = d.createBindGroupLayout({ entries: scr });
@@ -219,7 +220,7 @@ export class Renderer {
       post('down', 'rgba16float'), post('up', 'rgba16float'), post('final_', 'rgba8unorm'), post('fxaa', this.format),
       d.createComputePipelineAsync({ layout: pl(this.L0, this.L1, this.L2, this.L3a), compute: { module: mAssign, entryPoint: 'main' } }),
     ]);
-    this.g0 = d.createBindGroup({ layout: this.L0, entries: [{ binding: 0, resource: { buffer: this.frameBuf } }, { binding: 1, resource: { buffer: this.instBuf } }] });
+    this.g0 = d.createBindGroup({ layout: this.L0, entries: [{ binding: 0, resource: { buffer: this.frameBuf } }, { binding: 1, resource: { buffer: this.instBuf } }, { binding: 2, resource: { buffer: this.floorGpu } }] });
     this.g3h = d.createBindGroup({ layout: this.L3h, entries: [{ binding: 0, resource: this.hmap.createView() }] });
     this.makeTraceGroup();
     // 街の描画は束にまとめて使い回す
@@ -248,13 +249,13 @@ export class Renderer {
     const F = new Float32Array(128); this.frameValues(F, null); d.queue.writeBuffer(this.frameBuf, 0, F);
     const B = new Float32Array(n * 8);
     for (let i = 0; i < n; i++) { const u = c.slotU[i * 8 + 7]; if (u === NONE) continue; const b = c.bestOf(u & 0xffff, Math.floor(i / SLOTS)); if (b) B.set(b, i * 8); }
-    const bb = this.buf(B.byteLength, U().STORAGE, B), sb = this.buf(c.samples.byteLength, U().STORAGE, c.samples), out = this.buf(n * 4, U().STORAGE | U().COPY_SRC), rb = d.createBuffer({ size: n * 4, usage: U().COPY_DST | U().MAP_READ });
+    const bb = this.buf(B.byteLength, U().STORAGE, B), sb = this.buf(c.samples.byteLength, U().STORAGE, c.samples), out = this.buf(n * 8, U().STORAGE | U().COPY_SRC), rb = d.createBuffer({ size: n * 8, usage: U().COPY_DST | U().MAP_READ });
     const tex = (format) => d.createTexture({ size: [1, 1], format, usage: T().TEXTURE_BINDING | T().RENDER_ATTACHMENT }).createView();
     const g2 = d.createBindGroup({ layout: this.L2, entries: ['depth32float', 'r32uint', 'rgb10a2unorm'].map((f, binding) => ({ binding, resource: tex(f) })) });
     const g3 = d.createBindGroup({ layout: this.L3a, entries: [{ binding: 0, resource: { buffer: sb } }, { binding: 1, resource: { buffer: out } }, { binding: 2, resource: { buffer: bb } }] });
     const e = d.createCommandEncoder(), p = e.beginComputePass();
     p.setPipeline(this.pAssign);[this.g0, this.g1, g2, g3].forEach((g, i) => p.setBindGroup(i, g)); p.dispatchWorkgroups(Math.ceil(n / 64)); p.end();
-    e.copyBufferToBuffer(out, 0, rb, 0, n * 4); d.queue.submit([e.finish()]);
+    e.copyBufferToBuffer(out, 0, rb, 0, n * 8); d.queue.submit([e.finish()]);
     await rb.mapAsync(GPUMapMode.READ);
     c.applySeen(new Float32Array(rb.getMappedRange())); rb.unmap();
     [sb, bb, out, rb].forEach(b => b.destroy());
@@ -270,7 +271,7 @@ export class Renderer {
     const c = [o.spec, o.wet, o.pre ? 1 : 0, o.contact];
     const right = cam ? [...cam.r, 0] : [0, 0, 0, 0], up = cam ? [...cam.u, 0] : [0, 0, 0, 0];
     F.set(c, 52); F.set(right, 56); F.set(up, 60);
-    F.set([...g.lo, g.vox], 64); F.set([...g.dim, g.cap], 68); F.set([h.x0, h.z0, 1 / h.w, 1 / h.d], 72); F.set([o.fill, 0, 0, 0], 76);
+    F.set([...g.lo, g.vox], 64); F.set([...g.dim, g.cap], 68); F.set([h.x0, h.z0, 1 / h.w, 1 / h.d], 72); F.set([o.fill, o.floorGrid ? 1 : 0, 0, 0], 76); { const f = this.city.floor; F.set([f.x0, f.z0, f.nx, f.nz], 80); }
   }
 
   resize() {
@@ -316,12 +317,14 @@ export class Renderer {
     const hdr = { view: this.vHdr, loadOp: 'load', storeOp: 'store' }, dro = { view: this.vDepth, depthReadOnly: true };
     p = enc.beginRenderPass({ colorAttachments: [{ ...hdr, loadOp: 'clear' }], depthStencilAttachment: dro, ...ts('マテリアル') }); p.executeBundles([this.bMain]); p.end();
     const n = this.city.lights.length, final = o.view === 0 || o.view === 1 || o.view === 7;
-    if (final && o.view !== 1) { p = enc.beginRenderPass({ colorAttachments: [hdr], depthStencilAttachment: dro }); p.setPipeline(this.pBulb); p.setBindGroup(0, this.g0); p.setBindGroup(1, this.g1); p.draw(4, n); p.end(); }
+    // 仕上げ = 灯の玉の始まりから FXAA の終わりまで
+    const w = tm?.slot('仕上げ'), from = w ? { timestampWrites: { querySet: w.querySet, beginningOfPassWriteIndex: w.beginningOfPassWriteIndex } } : {}, to = w ? { timestampWrites: { querySet: w.querySet, endOfPassWriteIndex: w.endOfPassWriteIndex } } : {}, bulbs = final && o.view !== 1;
+    if (bulbs) { p = enc.beginRenderPass({ colorAttachments: [hdr], depthStencilAttachment: dro, ...from }); p.setPipeline(this.pBulb); p.setBindGroup(0, this.g0); p.setBindGroup(1, this.g1); p.draw(4, n); p.end(); }
     const full = (view, pipe, g, t = {}) => { const q = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store' }], ...t }); q.setPipeline(pipe); q.setBindGroup(0, g); q.draw(3); q.end(); };
-    this.mips.forEach((v, i) => full(v, this.pDown, this.gDown[i]));
+    this.mips.forEach((v, i) => full(v, this.pDown, this.gDown[i], i === 0 && !bulbs ? from : {}));
     for (let i = 4; i >= 0; i--) full(this.ups[i], this.pUp, this.gUp[i]);
-    full(this.vLdr, this.pFinal, this.gFinal, ts('仕上げ'));
-    full(this.ctx.getCurrentTexture().createView(), this.pFxaa, this.gFxaa);
+    full(this.vLdr, this.pFinal, this.gFinal);
+    full(this.ctx.getCurrentTexture().createView(), this.pFxaa, this.gFxaa, to);
     tm?.resolve(enc); d.queue.submit([enc.finish()]); tm?.read();
   }
 }

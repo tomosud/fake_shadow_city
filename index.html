@@ -11,6 +11,7 @@
 <body>
 <canvas id="view" tabindex="0" aria-label="夜の街の 3D 表示。ドラッグで見回し、WASD で移動"></canvas>
 <p id="status" role="status">準備しています</p>
+<dl id="ms" aria-label="処理ごとの GPU 時間"></dl>
 <aside id="panel">
   <header><h1>Fake Shadow City</h1><button id="fold" type="button" aria-expanded="true" aria-controls="body">閉じる</button></header>
   <div id="body">
@@ -18,7 +19,7 @@
     <p class="keys">ドラッグ 見回す　WASD 移動　Q E 上下　Shift 速く　F 手持ちのライト</p>
     <div id="controls"></div>
     <button id="reset" type="button">設定を最初に戻す</button>
-    <h2>計測</h2><dl id="stats"></dl>
+    <h2>内訳</h2><dl id="stats"></dl>
     <p class="credit">街の形: <a href="https://www.mlit.go.jp/plateau/">国土交通省 PLATEAU</a> の 3D 都市モデル（CC BY 4.0）と国土地理院の標高データを加工した簡易模型。実際の街並みや店舗とは異なります。<a href="https://github.com/tomosud/fake_shadow_city">仕組みとコード</a></p>
   </div>
 </aside>

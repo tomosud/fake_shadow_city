@@ -20,13 +20,13 @@ fn traceOcc(o: Occ, P: vec3f, D: vec3f, tmin: f32, tmax: f32, src: f32, dist: f3
   let n = min(a, b); let f = max(a, b);
   var t = max(max(n.x, n.y), max(n.z, tmin));
   let t1 = min(min(f.x, f.y), min(f.z, tmax));
-  if (t >= t1) { return 1.0; }
+  if (t >= t1) { return limit; }   // 箱に当たらない部品は、それまでの結果を変えない
   let inset = o.dim.xyz / o.size.xyz;
   let asize = vec3f(textureDimensions(atlas));
   var res = limit;
   let minStep = max(0.02, o.size.w * 0.3);
   let steps = i32(frame.b.y);
-  var prev = 1e9;
+  var prev = 1e9; var h = 0.0;
   for (var i = 0; i < steps; i++) {
     let p = ro + rd * t;
     let q = clamp(p, lo, hi);
@@ -36,14 +36,14 @@ fn traceOcc(o: Occ, P: vec3f, D: vec3f, tmin: f32, tmax: f32, src: f32, dist: f3
     let w = max(src * t / dist, 0.004);
     var r = d / w;
     if (d > 0.0 && prev < 1e8 && prev > 0.0) {
-      // 前後 2 点から最接近点を推定する (Aaltonen)。歩幅による縞が減る
-      let y = min(d * d / (2.0 * prev), d); let c = sqrt(max(d * d - y * y, 0.0));
-      r = min(r, c / max(src * max(t - y, 0.0) / dist, 0.004));
+      // 前後 2 つの球の交わりから最接近点を推定する (Aaltonen)。歩幅 h が直前の距離と違うときも成り立つ形
+      let y = (h * h - prev * prev + d * d) / (2.0 * h);
+      if (y > 0.0 && y < min(h, d)) { r = min(r, sqrt(d * d - y * y) / max(src * (t - y) / dist, 0.004)); }
     }
     prev = d;
     res = min(res, r);
     if (res <= -1.0) { return -1.0; }
-    t += max(abs(d), minStep);
+    h = max(abs(d), minStep); t += h;
     if (t >= t1) { break; }
   }
   return res;
