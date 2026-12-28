@@ -194,7 +194,7 @@ export class Renderer {
     this.L2v = d.createBindGroupLayout({ entries: [...scr, { binding: 3, visibility: FC, texture: {} }, { binding: 4, visibility: FC, texture: {} }] });
     this.L3v = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: 4, storageTexture: { access: 'write-only', format: 'rgba8unorm' } }] });
     this.L3h = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: 1, texture: { sampleType: 'unfilterable-float' } }] });
-    this.L3a = d.createBindGroupLayout({ entries: [ro(0, 4), { binding: 1, visibility: 4, buffer: { type: 'storage' } }] });
+    this.L3a = d.createBindGroupLayout({ entries: [ro(0, 4), { binding: 1, visibility: 4, buffer: { type: 'storage' } }, ro(2, 4)] });
     this.LP = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: 2, texture: {} }, { binding: 1, visibility: 2, sampler: {} }, { binding: 2, visibility: 2, texture: {} }, { binding: 3, visibility: 2, texture: { sampleType: 'depth' } }, { binding: 4, visibility: 2, buffer: {} }, { binding: 5, visibility: 2, texture: { viewDimension: '3d' } }] });
     const pl = (...g) => d.createPipelineLayout({ bindGroupLayouts: g });
     const mod = async (label, ...c) => { const m = d.createShaderModule({ label, code: c.join('\n') }); const i = await m.getCompilationInfo(); for (const e of i.messages) if (e.type === 'error') { const t = `${label}:${e.lineNum}: ${e.message}`; this.errors.push(t); console.error(t); } return m; };
@@ -246,16 +246,18 @@ export class Renderer {
   async refineAssign() {
     const d = this.device, c = this.city, n = c.receiverCount * SLOTS;
     const F = new Float32Array(128); this.frameValues(F, null); d.queue.writeBuffer(this.frameBuf, 0, F);
-    const sb = this.buf(c.samples.byteLength, U().STORAGE, c.samples), out = this.buf(n * 4, U().STORAGE | U().COPY_SRC), rb = d.createBuffer({ size: n * 4, usage: U().COPY_DST | U().MAP_READ });
+    const B = new Float32Array(n * 8);
+    for (let i = 0; i < n; i++) { const u = c.slotU[i * 8 + 7]; if (u === NONE) continue; const b = c.bestOf(u & 0xffff, Math.floor(i / SLOTS)); if (b) B.set(b, i * 8); }
+    const bb = this.buf(B.byteLength, U().STORAGE, B), sb = this.buf(c.samples.byteLength, U().STORAGE, c.samples), out = this.buf(n * 4, U().STORAGE | U().COPY_SRC), rb = d.createBuffer({ size: n * 4, usage: U().COPY_DST | U().MAP_READ });
     const tex = (format) => d.createTexture({ size: [1, 1], format, usage: T().TEXTURE_BINDING | T().RENDER_ATTACHMENT }).createView();
     const g2 = d.createBindGroup({ layout: this.L2, entries: ['depth32float', 'r32uint', 'rgb10a2unorm'].map((f, binding) => ({ binding, resource: tex(f) })) });
-    const g3 = d.createBindGroup({ layout: this.L3a, entries: [{ binding: 0, resource: { buffer: sb } }, { binding: 1, resource: { buffer: out } }] });
+    const g3 = d.createBindGroup({ layout: this.L3a, entries: [{ binding: 0, resource: { buffer: sb } }, { binding: 1, resource: { buffer: out } }, { binding: 2, resource: { buffer: bb } }] });
     const e = d.createCommandEncoder(), p = e.beginComputePass();
     p.setPipeline(this.pAssign);[this.g0, this.g1, g2, g3].forEach((g, i) => p.setBindGroup(i, g)); p.dispatchWorkgroups(Math.ceil(n / 64)); p.end();
     e.copyBufferToBuffer(out, 0, rb, 0, n * 4); d.queue.submit([e.finish()]);
     await rb.mapAsync(GPUMapMode.READ);
     c.applySeen(new Float32Array(rb.getMappedRange())); rb.unmap();
-    [sb, out, rb].forEach(b => b.destroy());
+    [sb, bb, out, rb].forEach(b => b.destroy());
   }
 
   frameValues(F, cam) {

@@ -15,6 +15,18 @@ export async function loadCity(progress) {
   return new City(meta, bin);
 }
 
+// 点に最も近い三角形上の点 (重心座標)。Ericson, Real-Time Collision Detection 5.1.5
+function closest(p, a, b, c) {
+  const S = (u, v) => [u[0] - v[0], u[1] - v[1], u[2] - v[2]], D = (u, v) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+  const ab = S(b, a), ac = S(c, a), ap = S(p, a), d1 = D(ab, ap), d2 = D(ac, ap); if (d1 <= 0 && d2 <= 0) return [1, 0, 0];
+  const bp = S(p, b), d3 = D(ab, bp), d4 = D(ac, bp); if (d3 >= 0 && d4 <= d3) return [0, 1, 0];
+  const vc = d1 * d4 - d3 * d2; if (vc <= 0 && d1 >= 0 && d3 <= 0) { const v = d1 / (d1 - d3 || 1); return [1 - v, v, 0]; }
+  const cp = S(p, c), d5 = D(ab, cp), d6 = D(ac, cp); if (d6 >= 0 && d5 <= d6) return [0, 0, 1];
+  const vb = d5 * d2 - d1 * d6; if (vb <= 0 && d2 >= 0 && d6 <= 0) { const w = d2 / (d2 - d6 || 1); return [1 - w, 0, w]; }
+  const va = d3 * d6 - d5 * d4; if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const w = (d4 - d3) / (d4 - d3 + d5 - d6 || 1); return [0, 1 - w, w]; }
+  const k = 1 / (va + vb + vc || 1); return [1 - (vb + vc) * k, vb * k, vc * k];
+}
+
 class City {
   constructor(meta, bin) {
     Object.assign(this, meta);
@@ -36,6 +48,7 @@ class City {
     this.lightF = new Float32Array(this.lightBuf); this.lightU = new Uint32Array(this.lightBuf);
     this.lists = new Uint32Array(this.lights.length * LIST);
     this.staticLists = this.lights.map(() => []);
+    this.best = new Map();                                             // (マス, 灯) -> その灯がいちばん強く当たる点
     this.ratio = new Map(); this.see = new Map();                      // 先に調べた見え具合 (マス, 灯) -> 得点
     this.buildCells();
     this.buildReceivers();
@@ -72,6 +85,10 @@ class City {
         }
       }
       m.box = box; m.pts = pts;
+      // マスごとの三角形 (多いマスは面積の大きい順に 160 枚まで)
+      m.tris = Array.from({ length: n }, () => []);
+      for (let t = 0; t < A.length; t++) m.tris[cell[t]].push(t);
+      m.tris = m.tris.map(a => a.length > 160 ? a.sort((p, q) => A[q] - A[p]).slice(0, 160) : a);
     }
   }
 
@@ -197,6 +214,21 @@ class City {
     }
     return true;
   }
+  // 粗い距離場の部品に灯がめり込むほど近いと、灯のすぐ横で嘘の影が出る。その部品は、この灯の影には使わない
+  tooCoarse(l, o) {
+    const m = this.meshes[o.m], vox = (m.brick ? m.brick.voxel : 0) * o.scale; if (vox < 0.3) return false;
+    const x = o.x, s2 = o.scale * o.scale, w = [0, 1, 2].map(d => l.p[d] - x[d * 4 + 3]), L = [0, 1, 2].map(e => (w[0] * x[e] + w[1] * x[4 + e] + w[2] * x[8 + e]) / s2);
+    const lim = vox * 0.6 / o.scale, { vf, indexData: ix } = this;
+    for (let e = 0; e < 3; e++) if (L[e] < m.lo[e] - lim || L[e] > m.hi[e] + lim) return false;
+    for (let t = m.first; t < m.first + m.count; t += 3) {
+      const a = ix[t] * 6, b = ix[t + 1] * 6, c = ix[t + 2] * 6; let out = false;
+      for (let e = 0; e < 3 && !out; e++) out = Math.min(vf[a + e], vf[b + e], vf[c + e]) > L[e] + lim || Math.max(vf[a + e], vf[b + e], vf[c + e]) < L[e] - lim;
+      if (out) continue;
+      const v = [a, b, c].map(q => [vf[q], vf[q + 1], vf[q + 2]]), k = closest(L, v[0], v[1], v[2]);
+      if (Math.hypot(...[0, 1, 2].map(e => v[0][e] * k[0] + v[1][e] * k[1] + v[2][e] * k[2] - L[e])) < lim) return true;
+    }
+    return false;
+  }
   gather(l) {
     if (!l.r) return [];
     const seen = new Set(), out = [];
@@ -204,7 +236,7 @@ class City {
       for (const i of this.occGrid.get(key(x, z)) || []) {
         if (seen.has(i) || i === l.o) continue; seen.add(i);
         const o = this.instances[i];
-        if (this.touches(l, o)) out.push(i);
+        if (this.touches(l, o) && !this.tooCoarse(l, o)) out.push(i);
       }
     }
     // 見かけの大きい物から (早く塞がるほど歩数が減る)
@@ -229,17 +261,48 @@ class City {
       if (put) { if (!a) this.lightGrid.set(k, a = []); a.push(i); } else if (a) this.lightGrid.set(k, a.filter(j => j !== i));
     }
   }
-  score(l, r) {
-    // 標本点 8 個での照度。平均と最大を混ぜる
-    const S = this.samples, lum = (l.cd[0] * 0.3 + l.cd[1] * 0.5 + l.cd[2] * 0.2) / l.w, r2 = l.r * l.r, edge = 1 - l.w / (2 * Math.PI);
+  // マスの中で、その灯がいちばん強く当たる点。標本点 8 個だけだと、端にだけ届く灯を取りこぼして境目で光が切れる
+  bestPoint(l, r) {
+    const o = this.instances[this.rinst[r]], m = this.meshes[o.m], x = o.x, { vf, vi8, indexData: ix } = this, s2 = o.scale * o.scale;
+    const w = [0, 1, 2].map(d => l.p[d] - x[d * 4 + 3]), L = [0, 1, 2].map(e => (w[0] * x[e] + w[1] * x[4 + e] + w[2] * x[8 + e]) / s2);
+    const leaf = this.samples[r * SAMPLES * 8 + 7]; let top = 0, P = null, N = null;
+    // スポットは最寄りの点が円錐の外に出ることがあるので、軸に沿った点からの最寄りも調べる
+    const cone = l.w < 12, ax = cone ? [0, 1, 2].map(e => (l.d[0] * x[e] + l.d[1] * x[4 + e] + l.d[2] * x[8 + e]) / s2) : null, edge = 1 - l.w / (2 * Math.PI);
+    const from = cone ? [0, 0.12, 0.25, 0.45, 0.7, 1].map(k => L.map((v, e) => v + ax[e] * l.r * k)) : [L];
+    for (const t of m.tris[r - o.rb]) {
+      const i = [0, 1, 2].map(k => ix[m.first + t * 3 + k]), v = i.map(q => [vf[q * 6], vf[q * 6 + 1], vf[q * 6 + 2]]);
+      for (const f of from) {
+        const b = closest(f, v[0], v[1], v[2]), p = [0, 1, 2].map(d => v[0][d] * b[0] + v[1][d] * b[1] + v[2][d] * b[2]);
+        const n = [0, 1, 2].map(d => (vi8[i[0] * 24 + 12 + d] * b[0] + vi8[i[1] * 24 + 12 + d] * b[1] + vi8[i[2] * 24 + 12 + d] * b[2]) / 127);
+        const u = [L[0] - p[0], L[1] - p[1], L[2] - p[2]], d2 = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]) * s2; if (d2 > l.r * l.r) continue;
+        const D = Math.sqrt(d2) + 1e-4, c = (u[0] * n[0] + u[1] * n[1] + u[2] * n[2]) * o.scale / D;
+        let e = (leaf ? Math.max(0, c * 0.6 + 0.4) : c) / Math.max(d2, 0.04);
+        if (cone) { const k = Math.max(0, Math.min(1, (-(u[0] * ax[0] + u[1] * ax[1] + u[2] * ax[2]) * s2 / D - edge) / ((1 - edge) * 0.45))); e *= k * k * (3 - 2 * k); }
+        if (e > top) { top = e; P = p; N = n; }
+      }
+    }
+    if (!P) return null;
+    return [...[0, 1, 2].map(d => x[d * 4] * P[0] + x[d * 4 + 1] * P[1] + x[d * 4 + 2] * P[2] + x[d * 4 + 3]), leaf, ...[0, 1, 2].map(d => (x[d * 4] * N[0] + x[d * 4 + 1] * N[1] + x[d * 4 + 2] * N[2]) / o.scale), 1];
+  }
+  bestOf(i, r) {
+    if (this.isMover(this.instances[this.rinst[r]])) return null;
+    if (i === this.handLight) return this.bestPoint(this.lights[i], r);
+    const k = r * 8192 + i; let b = this.best.get(k);
+    if (b === undefined) this.best.set(k, b = this.bestPoint(this.lights[i], r));
+    return b;
+  }
+  score(l, r, best) {
+    // 標本点 8 個と、いちばん強く当たる点での照度。平均と最大を混ぜる
+    const lum = (l.cd[0] * 0.3 + l.cd[1] * 0.5 + l.cd[2] * 0.2) / l.w, r2 = l.r * l.r, edge = 1 - l.w / (2 * Math.PI);
     let sum = 0, mx = 0;
-    for (let j = 0; j < SAMPLES; j++) {
-      const b = (r * SAMPLES + j) * 8, x = l.p[0] - S[b], y = l.p[1] - S[b + 1], z = l.p[2] - S[b + 2], d2 = x * x + y * y + z * z;
+    for (let j = 0; j <= SAMPLES; j++) {
+      if (j === SAMPLES && !best) break;
+      const S = j === SAMPLES ? best : this.samples, b = j === SAMPLES ? 0 : (r * SAMPLES + j) * 8, x = l.p[0] - S[b], y = l.p[1] - S[b + 1], z = l.p[2] - S[b + 2], d2 = x * x + y * y + z * z;
       if (d2 > r2) continue;
-      const d = Math.sqrt(d2) + 1e-4, c = (x * S[b + 4] + y * S[b + 5] + z * S[b + 6]) / d, nl = S[b + 7] ? Math.max(0, c * 0.6 + 0.4) * 0.7 : c; if (nl <= 0) continue;
+      const d = Math.sqrt(d2) + 1e-4, c = (x * S[b + 4] + y * S[b + 5] + z * S[b + 6]) / d, nl = (j === SAMPLES ? S[3] : S[b + 7]) ? Math.max(0, c * 0.6 + 0.4) * 0.7 : c; if (nl <= 0) continue;
       let e = nl / Math.max(d2, 0.04); const q = d2 / r2; e *= (1 - q * q) ** 2;
       if (l.w < 12) { const k = Math.max(0, Math.min(1, (-(x * l.d[0] + y * l.d[1] + z * l.d[2]) / d - edge) / ((1 - edge) * 0.45))); e *= k * k * (3 - 2 * k) * 1.35; }
-      sum += e; if (e > mx) mx = e;
+      if (j < SAMPLES) sum += e; if (e > mx) mx = e;
     }
     return (sum / SAMPLES * 0.7 + mx * 0.3) * lum;
   }
@@ -253,7 +316,7 @@ class City {
         for (let k = 0; k < 3; k++) { const e = Math.max(B[a + k] - l.p[k], l.p[k] - B[a + 3 + k], 0); d2 += e * e; }
         if (d2 >= l.r * l.r) continue;
         const known = this.see.get(r * 8192 + i);
-        const s = known !== undefined ? known : this.score(l, r) + 1e-4 / (1 + d2);
+        const s = known !== undefined ? known : this.score(l, r, this.bestOf(i, r)) + 1e-4 / (1 + d2);
         if (s > 2e-3) c.push([s, i]);
       }
     }
@@ -287,7 +350,7 @@ class City {
       const raw = this.slotU[(r * SLOTS + k) * 8 + 7], id = raw & 0xffff; if (raw === NONE || this.isMover(this.instances[this.rinst[r]])) break;
       const v = score[r * SLOTS + k];
       this.see.set(r * 8192 + id, v);
-      this.ratio.set(r * 8192 + id, Math.round(255 * Math.min(1, v / Math.max(this.score(this.lights[id], r), 1e-6))));
+      this.ratio.set(r * 8192 + id, Math.round(255 * Math.min(1, v / Math.max(this.score(this.lights[id], r, this.bestOf(id, r)), 1e-6))));
     }
     this.assignAll();
   }
