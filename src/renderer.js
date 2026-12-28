@@ -271,7 +271,7 @@ export class Renderer {
     const c = [o.spec, o.wet, o.pre ? 1 : 0, o.contact];
     const right = cam ? [...cam.r, 0] : [0, 0, 0, 0], up = cam ? [...cam.u, 0] : [0, 0, 0, 0];
     F.set(c, 52); F.set(right, 56); F.set(up, 60);
-    F.set([...g.lo, g.vox], 64); F.set([...g.dim, g.cap], 68); F.set([h.x0, h.z0, 1 / h.w, 1 / h.d], 72); F.set([o.fill, o.floorGrid ? 1 : 0, 0, 0], 76); { const f = this.city.floor; F.set([f.x0, f.z0, f.nx, f.nz], 80); }
+    F.set([...g.lo, g.vox], 64); F.set([...g.dim, g.cap], 68); F.set([h.x0, h.z0, 1 / h.w, 1 / h.d], 72); F.set([o.fill, o.floorGrid ? 1 : 0, o.floorMix & 1, o.floorMix >> 1], 76); { const f = this.city.floor; F.set([f.x0, f.z0, f.nx, f.nz], 80); }
   }
 
   resize() {

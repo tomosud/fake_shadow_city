@@ -38,17 +38,40 @@ struct VOut {
 }
 
 // 床は部品ではなく、世界座標の 4 m 格子からライトを引く
-fn receiverOf(v: VOut, N: vec3f) -> u32 {
-  if ((v.flags & 16u) == 0u || frame.d.y < 0.5 || N.y < 0.7) { return v.rid; }
-  let c = floor(v.P.xz / 4.0) - frame.floor.xy;
-  if (any(c < vec2f(0.0)) || any(c >= frame.floor.zw)) { return v.rid; }
+fn onGrid(v: VOut, N: vec3f) -> bool { return (v.flags & 16u) != 0u && frame.d.y > 0.5 && N.y >= 0.7; }
+fn cellAt(cell: vec2f, y: f32) -> u32 {
+  let c = cell - frame.floor.xy;
+  if (any(c < vec2f(0.0)) || any(c >= frame.floor.zw)) { return NONE; }
   let k = (u32(c.y) * u32(frame.floor.z) + u32(c.x)) * 4u;
   for (var i = 0u; i < 4u; i++) {
     let e = floorGrid[k + i];
     if (e.x == NONE) { break; }
-    if (v.P.y <= bitcast<f32>(e.y)) { return e.x; }
+    if (y <= bitcast<f32>(e.y)) { return e.x; }
   }
-  return v.rid;
+  return NONE;
+}
+// 画素ごとに決まった 0..1 の値 2 つ (Interleaved Gradient Noise の向き違い)
+fn dither2(px: vec2f) -> vec2f {
+  let p = floor(px);
+  return fract(52.9829189 * fract(vec2f(dot(p, vec2f(0.06711056, 0.00583715)), dot(p, vec2f(0.00583715, 0.06711056)) + 0.37)) + frame.d.w);   // d.w の小数部で模様を変えられる (時間方向の平均を試すとき用)
+}
+// マス c の灯の表で、この灯が何番目か。無ければ SLOTS (そのマスからは見えない灯)
+fn rankIn(c: u32, id: u32) -> u32 {
+  for (var m = 0u; m < SLOTS - 1u; m++) {
+    let q = slots[c * SLOTS + m].id;
+    if (q == NONE) { break; }
+    if (lightId(q) == id) { return m; }
+  }
+  return SLOTS;
+}
+fn receiverOf(v: VOut, N: vec3f) -> u32 {
+  if (!onGrid(v, N)) { return v.rid; }
+  if (frame.d.w > 0.5) {   // 引く位置を ±2 m ずらす。平均すると、隣り合う 4 マスを距離で混ぜたのと同じになる
+    let r = cellAt(floor(v.P.xz / 4.0 + dither2(v.pos.xy) - 0.5), v.P.y);
+    if (r != NONE) { return r; }
+  }
+  let r = cellAt(floor(v.P.xz / 4.0), v.P.y);
+  return select(r, v.rid, r == NONE);
 }
 
 struct GOut { @location(0) id: u32, @location(1) n: vec4f };
@@ -170,8 +193,37 @@ fn heat(x: f32) -> vec3f {
 
   var diff = vec3f(0.0); var spec = gloss / max(glossW, 1e-4); var dbg = vec2f(1.0); var used = 0.0; var refill = 0.0;
   let KF = min(K + u32(frame.d.x), SLOTS - 1u);
-  if (KF == 4u && frame.d.x > 0.0) { diff += unpackColor(slots[base + SLOTS - 1u].color) * frame.a.z; }
-  for (var k = 0u; k < KF; k++) {
+  // 床のマスの補間: 隣り合う 4 マスと重み。影を追う灯は、それを持つマスの重みだけ残す
+  var nb = vec4u(NONE); var nw = vec4f(0.0); var own = vec4u(NONE);
+  let blend = frame.d.z > 0.5 && K <= 4u && onGrid(v, N);
+  if (blend) {
+    let g = v.P.xz / 4.0 - 0.5; let g0 = floor(g); let f = g - g0;
+    for (var i = 0u; i < 4u; i++) {
+      let o = vec2f(f32(i & 1u), f32(i >> 1u));
+      nb[i] = cellAt(g0 + o, v.P.y);
+      if (nb[i] != NONE) { nw[i] = mix(1.0 - f.x, f.x, o.x) * mix(1.0 - f.y, f.y, o.y); }
+    }
+    nw /= max(dot(nw, vec4f(1.0)), 1e-4);
+    for (var k = 0u; k < K; k++) { if (slots[base + k].id != NONE) { own[k] = lightId(slots[base + k].id); } }
+    for (var i = 0u; i < 4u; i++) {
+      if (nw[i] <= 0.0) { continue; }
+      let nbase = nb[i] * SLOTS;
+      if (frame.d.x > 0.0) { diff += unpackColor(slots[nbase + SLOTS - 1u].color) * (frame.a.z * nw[i]); }
+      for (var k = 0u; k < KF; k++) {
+        let s = slots[nbase + k];
+        if (s.id == NONE) { break; }
+        if (any(own == vec4u(lightId(s.id)))) { continue; }
+        let toL = s.p - v.P; let nl = saturate(dot(N, toL) / length(toL));
+        let att = lightAtten(s, toL, true);
+        if (nl * att <= 1e-6 || rankIn(rid, lightId(s.id)) == SLOTS) { continue; }   // こちらのマスから見えない灯は混ぜない (壁の向こうの灯が漏れる)
+        let E = unpackColor(s.color) * (att * select(bakedVis(s.id), 1.0, frame.b.z < 0.5) * nw[i] * frame.a.z);
+        diff += E * nl;
+        if (frame.c.x > 0.5 && !(isGround && frame.c.x > 1.5)) { spec += E * ggxSphere(s, v.P, N, V, rough, F0); }
+      }
+    }
+  }
+  if (!blend && KF == 4u && frame.d.x > 0.0) { diff += unpackColor(slots[base + SLOTS - 1u].color) * frame.a.z; }
+  for (var k = 0u; k < select(KF, K, blend); k++) {
     let s = slots[base + k];
     if (s.id == NONE) { break; }
     used += step(f32(k) + 0.5, f32(K));
@@ -187,7 +239,16 @@ fn heat(x: f32) -> vec3f {
       vis = visibility(s.id, s.p, unpack2x16float(s.cone).y, v.P, N);
       refill = 1.0;
     }
-    let E = unpackColor(s.color) * (att * vis * frame.a.z);
+    var share = 1.0;
+    if (blend) {
+      share = 0.0;
+      for (var i = 0u; i < 4u; i++) {
+        if (nw[i] <= 0.0) { continue; }
+        let m = rankIn(nb[i], own[k]);
+        if (m < KF || m == SLOTS) { share += nw[i]; }   // 平均の光に入っている分だけ引く。隣が知らない灯はそのまま残す
+      }
+    }
+    let E = unpackColor(s.color) * (att * vis * share * frame.a.z);
     diff += E * wrap;
     if (k < 2u) { dbg[k] = vis; }
     if (frame.c.x > 0.5 && !(isGround && frame.c.x > 1.5) && v.mat != 6u) {
