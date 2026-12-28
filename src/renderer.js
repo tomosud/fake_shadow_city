@@ -1,7 +1,7 @@
 import { SLOTS, LIST, NONE, SAMPLES } from './scene.js';
 
 const U = () => GPUBufferUsage, T = () => GPUTextureUsage;
-const load = n => fetch(`src/shaders/${n}.wgsl`).then(r => r.text());
+const load = n => fetch(`src/shaders/${n}.wgsl${window.VER || ''}`).then(r => r.text());
 
 export class Renderer {
   static async create(canvas, city, opt, progress) {

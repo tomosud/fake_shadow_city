@@ -10,8 +10,8 @@ const key = (x, z) => (x + 4096) * 8192 + (z + 4096);
 
 export async function loadCity(progress) {
   const [meta, bin] = await Promise.all([
-    fetch('assets/city.json').then(r => r.json()),
-    fetch('assets/city.bin.gz').then(r => new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()),
+    fetch(`assets/city.json${window.VER || ''}`).then(r => r.json()),
+    fetch(`assets/city.bin.gz${window.VER || ''}`).then(r => new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()),
   ]);
   progress('街データを展開');
   return new City(meta, bin);

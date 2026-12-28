@@ -24,6 +24,24 @@
   </div>
 </aside>
 <script>addEventListener("error", e => { if (e.target.tagName === "SCRIPT") document.getElementById("status").textContent = "プログラムを読み込めませんでした。再読み込みしてください"; }, true);</script>
-<script type="module" src="src/main.js"></script>
+<script>
+// 更新したら必ず新しいファイルを読む。公開した時刻 (index.html の Last-Modified) を版にして、全ファイルの URL に付ける。
+// src に JS を足したら、下の一覧にも足すこと
+(async () => {
+  let time = NaN;
+  try { time = Date.parse((await fetch(`index.html?t=${Date.now()}`, { method: "HEAD", cache: "no-store" })).headers.get("last-modified")); } catch {}
+  // この HTML 自体が古いときは、1 つの版につき 1 回だけ読み直す
+  if (time > Date.parse(document.lastModified)) {
+    try { if (sessionStorage.getItem("ver") !== String(time)) { sessionStorage.setItem("ver", time); location.reload(); return; } } catch {}
+  }
+  const v = window.VER = `?v=${(time || Date.now()).toString(36)}`;
+  const css = document.querySelector("link[rel=stylesheet]"), next = css.cloneNode();
+  next.href = `src/style.css${v}`; next.onload = () => css.remove(); css.after(next);
+  const map = document.createElement("script"); map.type = "importmap";
+  map.textContent = JSON.stringify({ imports: Object.fromEntries(["scene", "renderer", "dynamics", "math"].map(n => [`./src/${n}.js`, `./src/${n}.js${v}`])) });
+  const main = document.createElement("script"); main.type = "module"; main.src = `src/main.js${v}`;
+  document.body.append(map, main);
+})();
+</script>
 </body>
 </html>

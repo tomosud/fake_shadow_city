@@ -7,6 +7,7 @@
 - 開く: `run.bat`、または `python server.py <ポート>`
 - 街を作り直す: `python tools/bake_scene.py <グレイボックスの街のフォルダ> --cache <組み立て結果の置き場.pkl>`（元の街は読むだけ。初回は環境変数 `GRAYBOX_TOOL` に graybox の道具の場所を入れる）
 - 自動の撮影用: URL に `?noloop=1&size=1600x900&cam=9` を付け、`window.ready` を待って `app.step(0)` を呼ぶ。`slots` `fill` `shadow` `pre` `view` なども URL で渡せる
+- キャッシュ: 公開した時刻（`index.html` の Last-Modified）を版として全ファイルの URL に付ける。番号を手で上げる必要はない。`src` に JS を足したときだけ、`index.html` の一覧にも足す
 
 ## 次の候補
 
